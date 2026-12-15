@@ -1,76 +1,92 @@
 <div align="center">
 
-# myself.skill
+# myself.skill.omp
 
 与其放纵AI，不如蒸馏自己！
 
 </div>
 
-`myself.skill` is a Codex skill for distilling a user's local AI interaction history into a practical `SOUL.md` profile. It extracts user prompts and the immediately preceding agent replies from local Codex and Claude Code transcripts, then guides an agent to analyze profession signals, personality, work habits, communication style, technical strengths, collaboration preferences, and guardrails.
+`myself.skill.omp` runs natively in [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi). It extracts user prompts and preceding assistant replies from local OMP history, then guides OMP to write a practical `SOUL.md` profile: profession signals, work habits, communication style, technical strengths, collaboration preferences, and guardrails. Codex and Claude Code are optional history adapters, not dependencies.
 
-This repository contains only the skill implementation. It does not include user transcripts, extracted interactions, analysis results, or a generated `SOUL.md`.
+This repository contains only the skill implementation, synthetic tests, and the profile schema. It contains no personal transcripts or generated profiles.
 
-## Features
+## Installation in OMP
 
-- Parse local Codex JSONL transcripts from `~/.codex/sessions/**/*.jsonl` and `~/.codex/archived_sessions/**/*.jsonl`
-- Parse local Claude Code JSONL transcripts from `~/.claude/projects/**/*.jsonl`
-- Extract real user prompts and pair each with the previous agent reply in the same session
-- Filter first-turn prompts, tool-result pseudo-prompts, environment injections, and control messages
-- Generate `interactions.jsonl` and `summary.md` for downstream analysis
-- Provide a structured `SOUL.md` schema for stable personal profile generation
-
-## Installation
-
-Clone the repository into the Codex skills directory as `distill-myself`:
+Requirements: OMP and Python 3.10+ (standard library only). Install in OMP's native user skills directory:
 
 ```bash
-git clone git@github.com:musnows/myself.skill.git ~/.codex/skills/distill-myself
+mkdir -p ~/.omp/agent/skills
+git clone https://github.com/limshengxue/myself.skill.omp.git ~/.omp/agent/skills/distill-myself
 ```
 
-If you cloned it elsewhere, copy it into the skills directory:
+Or install for one project by cloning into `.omp/skills/distill-myself`. If already cloned elsewhere, copy the repository into either location, keeping `SKILL.md`, `scripts/`, and `references/` together. For a named OMP profile or a custom agent directory, use that profile/agent directory's `skills/distill-myself` instead.
 
-```bash
-cp -R /path/to/myself.skill ~/.codex/skills/distill-myself
-```
-
-## Usage
-
-Invoke it in Codex:
+Start a new OMP session after installation. With skill commands enabled (the default), invoke:
 
 ```text
-Use $distill-myself to parse my local Codex and Claude Code transcripts, analyze my interaction patterns, and write SOUL.md.
+/skill:distill-myself Analyze my local OMP history and write SOUL.md in the current directory.
 ```
 
-The skill will typically start by running:
+You can also ask OMP to use the `distill-myself` skill in ordinary language. OMP discovers the root `SKILL.md`; it does not need the optional Codex metadata in `agents/openai.yaml`.
+
+## Extraction
+
+The skill resolves its script relative to the skill directory. For the default user installation, you can run the same extraction yourself:
 
 ```bash
-python3 ~/.codex/skills/distill-myself/scripts/extract_interactions.py \
+python3 ~/.omp/agent/skills/distill-myself/scripts/extract_interactions.py \
+  --source omp \
   --output .ai-docs/distill-myself/interactions.jsonl \
   --summary .ai-docs/distill-myself/summary.md
 ```
 
-Useful options:
+Omitting `--source` also selects **OMP only**. The OMP workflow never automatically scans Codex or Claude Code history.
 
-- `--source codex`: parse Codex transcripts only
-- `--source claude`: parse Claude Code transcripts only
-- `--since YYYY-MM-DD`: include records at or after a date
-- `--until YYYY-MM-DD`: include records before a date
-- `--max-text-chars N`: truncate very large prompt/reply fields
-- `--include-context-prompts`: keep AGENTS/environment setup prompts
+- Default history: `~/.omp/agent/sessions/**/*.jsonl`.
+- `PI_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `OMP_PROFILE` (or legacy `PI_PROFILE`), and migrated `XDG_DATA_HOME/omp` locations on Linux/macOS are honored without reading config or credential files.
+- `--omp-root /path/to/agent` selects an agent directory containing `sessions/`.
+- `--omp-sessions-dir /path/to/sessions` overrides both root and environment defaults. Use it with OMP's custom `--session-dir`.
+- `--since YYYY-MM-DD` / `--until YYYY-MM-DD` select an inclusive start and exclusive end.
+- `--max-text-chars N` truncates large prompt/reply fields; `--max-records N` limits the sorted output.
+- `--include-context-prompts` keeps AGENTS/environment setup prompts, which are normally excluded.
 
-## Output
+The parser supports OMP v1 linear sessions and v2/v3 tree sessions. It pairs turns through `parentId` across all branches, skips first-turn and unanswered/consecutive user prompts, and excludes thinking, images, tool calls/results, internal messages, expanded skill bodies, and sessions marked `forkTrigger: task`. It reads inline text only: cold archives and blob references are not expanded, and copied fork histories are not deduplicated across files.
 
-The extractor writes:
+## Optional compatibility adapters
 
-- `interactions.jsonl`: one interaction per line, including `source`, `session_file`, `turn_index`, `previous_agent_reply`, and `user_prompt`
-- `summary.md`: source counts, record counts, timestamp range, and top working directories
+Existing Codex and Claude Code extraction remains available by explicit request:
 
-An agent then uses `references/soul_schema.md` to write `SOUL.md`.
+```bash
+python3 /path/to/distill-myself/scripts/extract_interactions.py \
+  --source codex --output interactions.jsonl
+python3 /path/to/distill-myself/scripts/extract_interactions.py \
+  --source claude --output interactions.jsonl
+```
 
-## Privacy
+Codex reads `~/.codex/sessions/` and `~/.codex/archived_sessions/`; Claude Code reads `~/.claude/projects/`. Override with `--codex-root` / `--claude-root`. `--source all` explicitly enables all three adapters. This changes the original upstream extractor's default from all sources to OMP only.
 
-The skill reads local transcripts and writes intermediate files under `.ai-docs/distill-myself/` by default. Do not commit `interactions.jsonl`, `summary.md`, or a generated `SOUL.md` to a public repository unless you have reviewed them for private information.
+To invoke the skill from Codex, install the same directory under `~/.codex/skills/distill-myself` and use `$distill-myself`, naming the requested history source. For Claude Code, use `~/.claude/skills/distill-myself` and `/distill-myself`. These installations are independent of OMP.
 
-## Language
+## Output and privacy
+
+The extractor writes `interactions.jsonl` (source, session path/id, timestamp, branch turn index, preceding reply, user prompt) and optional `summary.md` (counts, timestamp range, working directories). OMP then reads `references/soul_schema.md` and writes `SOUL.md`. Extraction itself requires no model credentials or network access; profile analysis runs in your configured OMP model session. If no paired turns exist, the skill reports insufficient history.
+
+Keep personal outputs local. `.ai-docs/`, `interactions.jsonl`, `summary.md`, and `SOUL.md` are ignored by Git. Review them before sharing; do not upload raw history without explicit permission.
+
+## Verification
+
+Tests use only generated fixtures in temporary homes, including an OMP-only home and synthetic Codex/Claude histories to verify source isolation and compatibility:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Optionally supply an installed OMP binary. Separate checks verify native discovery/skill URIs, execute the documented extractor, and exercise `/skill:distill-myself` through the real CLI against a keyless loopback stub. The stub checks invocation wiring, not model analysis or profile quality:
+
+```bash
+OMP_BINARY=/absolute/path/to/omp python3 -m unittest discover -s tests -v
+```
+
+Session and skill formats were checked against OMP v19.4.8 docs; native smoke checks passed with OMP v19.6.1. Format references: [OMP skills](https://github.com/can1357/oh-my-pi/blob/v19.4.8/docs/skills.md), [OMP sessions](https://github.com/can1357/oh-my-pi/blob/v19.4.8/docs/session.md), and [OMP path resolution](https://github.com/can1357/oh-my-pi/blob/main/packages/utils/src/dirs.ts).
 
 中文说明：[README.md](README.md)
