@@ -29,32 +29,37 @@ Start a new OMP session after installation. With skill commands enabled (the def
 
 You can also ask OMP to use the `distill-myself` skill in ordinary language. OMP discovers the root `SKILL.md`; it does not need the optional Codex metadata in `agents/openai.yaml`.
 
-## Extraction
+## Scalable profiling (default)
 
-The skill resolves its script relative to the skill directory. For the default user installation, you can run the same extraction yourself:
+The skill resolves its script relative to the installed skill directory. Run the same entry point yourself:
 
 ```bash
-python3 ~/.omp/agent/skills/distill-myself/scripts/extract_interactions.py \
+python3 ~/.omp/agent/skills/distill-myself/scripts/profile_history.py \
   --source omp \
-  --output .ai-docs/distill-myself/interactions.jsonl \
-  --summary .ai-docs/distill-myself/summary.md
+  --cache .ai-docs/distill-myself/cache.sqlite3 \
+  --output .ai-docs/distill-myself/digest.json
 ```
 
-Omitting `--source` also selects **OMP only**. The OMP workflow never automatically scans Codex or Claude Code history.
+The first run streams all eligible OMP files into SQLite in small transaction batches. It includes genuine first prompts and one-turn sessions, with `previous_agent_reply: null` when no reply exists. Interrupted runs resume committed per-file byte checkpoints. Refreshes stat the full inventory, reuse persistent fingerprints/excerpts for unchanged files without opening their transcripts, and invalidate changed/vanished evidence. Verified mutation/disappearance races defer only that file, exclude its evidence and report `coverage.deferred_files`; other files finish. The next run retries it from the beginning if present, or removes it if still absent. Permission, disk and SQLite failures remain fatal. Keep the cache between runs; one process should use a cache at a time.
 
-- Default history: `~/.omp/agent/sessions/**/*.jsonl`.
-- `PI_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `OMP_PROFILE` (or legacy `PI_PROFILE`), and migrated `XDG_DATA_HOME/omp` locations on Linux/macOS are honored without reading config or credential files.
-- `--omp-root /path/to/agent` selects an agent directory containing `sessions/`.
-- `--omp-sessions-dir /path/to/sessions` overrides both root and environment defaults. Use it with OMP's custom `--session-dir`.
-- `--since YYYY-MM-DD` / `--until YYYY-MM-DD` select an inclusive start and exclusive end.
-- `--max-text-chars N` truncates large prompt/reply fields; `--max-records N` limits the sorted output.
-- `--include-context-prompts` keeps AGENTS/environment setup prompts, which are normally excluded.
+OMP analyzes **only the bounded digest**, not the raw history or database. Defaults are at most **64 records and 48,000 serialized Unicode characters**, including metadata. Normalized exact dedup keeps occurrence frequency separately; bounded MinHash buckets suppress near duplicates. Project/month alternatives, recency, and reserved explicit corrections preserve diverse work signals. Selection is approximate and cannot represent every project or exception under a fixed budget.
 
-The parser supports OMP v1 linear sessions and v2/v3 tree sessions. It pairs turns through `parentId` across all branches, skips first-turn and unanswered/consecutive user prompts, and excludes thinking, images, tool calls/results, internal messages, expanded skill bodies, and sessions marked `forkTrigger: task`. It reads inline text only: cold archives and blob references are not expanded, and copied fork histories are not deduplicated across files.
+Progress goes to stderr: clear phases, processed/reused/changed/deferred counts and elapsed time; heartbeats default to 5 seconds in a TTY or 30 seconds when redirected. No transcript content, private paths, invented total or ETA appears there. Stdout is one JSON metrics object. Use `--quiet` to suppress progress or `--progress-interval SECONDS` to set the heartbeat. OMP should relay meaningful updates if its tool buffers output.
+
+Useful options:
+
+- Default history: `~/.omp/agent/sessions/**/*.jsonl`; OMP profile, agent-dir and migrated XDG defaults are honored without reading config/credential files.
+- `--omp-root /path/to/agent` selects an agent directory; `--omp-sessions-dir /path/to/sessions` overrides defaults (use the latter for OMP's custom `--session-dir`).
+- `--batch-size 250` controls transaction work units; `--cache` chooses the durable local index.
+- `--max-records 64` (maximum 256) and `--max-digest-chars 48000` bound model-facing evidence. Characters are a text-budget proxy, not exact model tokens.
+- `--since YYYY-MM-DD` / `--until YYYY-MM-DD` select cached evidence with an inclusive start and exclusive end; they do not shorten the initial full inventory.
+- `--include-context-prompts` keeps normally excluded AGENTS/environment prompts and invalidates previous parser checkpoints.
+
+Branch-aware OMP v1/v2/v3 parsing excludes tool results, thinking, images, expanded skill bodies and task sessions. Inline text only; lines over 2 MiB are skipped and counted, and cold archives/blob references are not expanded. Metadata reuse is a fast path, not byte-identity verification. SQLite batching recovers committed work after interruption; it is not an independent power-loss guarantee. See [algorithm, bounds and benchmark](references/scalable_extraction.md).
 
 ## Optional compatibility adapters
 
-Existing Codex and Claude Code extraction remains available by explicit request:
+The original `scripts/extract_interactions.py` raw exporter remains an explicit compatibility path. Its paired-turn contract still skips first prompts. Codex and Claude Code adapters remain opt-in:
 
 ```bash
 python3 /path/to/distill-myself/scripts/extract_interactions.py \
@@ -69,13 +74,15 @@ To invoke the skill from Codex, install the same directory under `~/.codex/skill
 
 ## Output and privacy
 
-The extractor writes `interactions.jsonl` (source, session path/id, timestamp, branch turn index, preceding reply, user prompt) and optional `summary.md` (counts, timestamp range, working directories). OMP then reads `references/soul_schema.md` and writes `SOUL.md`. Extraction itself requires no model credentials or network access; profile analysis runs in your configured OMP model session. If no paired turns exist, the skill reports insufficient history.
+`digest.json` contains coverage, budgets, selected counts and local evidence excerpts; it is the input for OMP's analysis using the unchanged `references/soul_schema.md`. Read it only after a successful command and `status: complete`. During a refresh the output is an empty `refresh_incomplete` marker so failed/interrupted updates do not leave stale evidence marked current. `SOUL.md` is written by OMP, not by the extractor.
 
-Keep personal outputs local. `.ai-docs/`, `interactions.jsonl`, `summary.md`, and `SOUL.md` are ignored by Git. Review them before sharing; do not upload raw history without explicit permission.
+The SQLite cache contains private local excerpts, identifiers, working directories and fingerprints. The default cache, digest and intermediate files live under ignored `.ai-docs/`; custom paths must also be kept private and out of version control. New cache/output files use owner-only permissions on POSIX. Remove the cache when you want to discard indexed history; a fresh cache path forces a new scan. Extraction requires no network or model credentials. Analysis runs in your configured OMP model session.
+
+Observed frequency counts entries, including copied fork histories; it does not establish independent confirmations. No selected evidence means insufficient history, not permission to invent a profile.
 
 ## Verification
 
-Tests use only generated fixtures in temporary homes, including an OMP-only home and synthetic Codex/Claude histories to verify source isolation and compatibility:
+Tests use generated fixtures only: original source isolation/compatibility, batched resume, zero-read refresh, updates/removals, branch pairing, first prompts, temporal diversity, hot-bucket comparison caps, rare corrections, budgets, and progress privacy:
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -86,6 +93,14 @@ Optionally supply an installed OMP binary. Separate checks verify native discove
 ```bash
 OMP_BINARY=/absolute/path/to/omp python3 -m unittest discover -s tests -v
 ```
+
+A reproducible synthetic 100,000-session benchmark runs the same profile CLI twice:
+
+```bash
+python3 scripts/benchmark_profile.py --sessions 100000
+```
+
+It reports subprocess wall time, child peak RSS, opened/reused counts and selected project/month/topic diversity. See [measurement details and limitations](references/scalable_extraction.md).
 
 Session and skill formats were checked against OMP v19.4.8 docs; native smoke checks passed with OMP v19.6.1. Format references: [OMP skills](https://github.com/can1357/oh-my-pi/blob/v19.4.8/docs/skills.md), [OMP sessions](https://github.com/can1357/oh-my-pi/blob/v19.4.8/docs/session.md), and [OMP path resolution](https://github.com/can1357/oh-my-pi/blob/main/packages/utils/src/dirs.ts).
 
