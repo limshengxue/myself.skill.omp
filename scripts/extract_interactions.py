@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract user prompts and preceding agent replies from Codex and Claude logs."""
+"""Extract user prompts and preceding agent replies from OMP, Codex, and Claude logs."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,9 +40,12 @@ class ParseResult:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Extract user prompts and previous agent replies from local Codex and Claude Code transcripts."
+        description="Extract user prompts and previous agent replies from local OMP transcripts (Codex/Claude adapters are opt-in)."
     )
-    parser.add_argument("--source", choices=("all", "codex", "claude"), default="all")
+    parser.add_argument("--source", choices=("omp", "all", "codex", "claude"), default="omp",
+                        help="History source; defaults to OMP only. 'all' explicitly enables all adapters.")
+    parser.add_argument("--omp-root", help="OMP agent directory; reads its sessions/ subtree.")
+    parser.add_argument("--omp-sessions-dir", help="Exact OMP sessions directory (overrides --omp-root and environment defaults).")
     parser.add_argument("--codex-root", default=str(Path.home() / ".codex"))
     parser.add_argument("--claude-root", default=str(Path.home() / ".claude"))
     parser.add_argument("--output", required=True, help="Output JSONL path.")
@@ -61,7 +65,8 @@ def iter_jsonl(path: Path) -> Iterable[tuple[int, dict[str, Any] | None]]:
             if not stripped:
                 continue
             try:
-                yield line_number, json.loads(stripped)
+                obj = json.loads(stripped)
+                yield line_number, obj if isinstance(obj, dict) else None
             except json.JSONDecodeError:
                 yield line_number, None
 
@@ -148,6 +153,122 @@ def date_bound(value: str | None) -> datetime | None:
     if not value:
         return None
     return datetime.fromisoformat(value).replace(tzinfo=timezone.utc)
+
+
+def default_omp_sessions_dir() -> Path:
+    """Match OMP's profile/agent-dir and migrated XDG data locations, without reading config or credentials."""
+    config_root = Path.home() / (os.environ.get("PI_CONFIG_DIR") or ".omp")
+    profile = os.environ.get("OMP_PROFILE", os.environ.get("PI_PROFILE", "")).strip()
+    if profile == "default":
+        profile = ""
+    if profile and (
+        not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", profile)
+        or profile in {".", ".."} or profile.endswith(".")
+        or re.match(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)", profile, re.I)
+    ):
+        raise ValueError("Invalid OMP profile; use --omp-sessions-dir to select a sessions directory explicitly.")
+    if profile:
+        config_root = config_root / "profiles" / profile
+    default_agent = config_root / "agent"
+    # A named profile owns its agent directory, just as in OMP.
+    override = os.environ.get("PI_CODING_AGENT_DIR") if not profile else None
+    agent_dir = Path(override).absolute() if override else default_agent
+    if agent_dir == default_agent and sys.platform in {"linux", "darwin"}:
+        xdg_data = os.environ.get("XDG_DATA_HOME")
+        if xdg_data:
+            xdg_root = Path(xdg_data) / "omp"
+            if profile:
+                xdg_root = xdg_root / "profiles" / profile
+            if xdg_root.exists():
+                return xdg_root / "sessions"
+    return agent_dir / "sessions"
+
+
+def discover_omp_files(sessions_dir: Path) -> list[Path]:
+    if not sessions_dir.exists():
+        return []
+    return sorted(sessions_dir.rglob("*.jsonl"))
+
+
+def omp_text(content: Any) -> str:
+    """Only visible text blocks: never tool calls/results, thinking, or image data."""
+    if isinstance(content, str):
+        return clean_text(content)
+    if not isinstance(content, list):
+        return ""
+    return clean_text("\n\n".join(
+        block["text"] for block in content
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+    ))
+
+
+def omp_records(path: Path, include_context_prompts: bool, max_text_chars: int) -> tuple[list[dict[str, Any]], int]:
+    """Extract every branch's turns once, inheriting reply state through parentId rather than file adjacency."""
+    records: list[dict[str, Any]] = []
+    bad_lines = 0
+    header: dict[str, Any] | None = None
+    # State is (visible assistant text since the preceding user turn, user turn count).
+    states: dict[str, tuple[tuple[str, ...], int]] = {}
+    previous_id: str | None = None
+    for line_number, obj in iter_jsonl(path):
+        if obj is None:
+            bad_lines += 1
+            continue
+        if obj.get("type") == "title":
+            continue
+        if obj.get("type") == "session":
+            header = obj
+            # Task prompts are authored by an agent, not the user being profiled.
+            if header.get("forkTrigger") == "task":
+                return [], bad_lines
+            states.clear()
+            previous_id = None
+            continue
+        if header is None:
+            continue
+        version = header.get("version", 1)
+        legacy = isinstance(version, int) and version < 2
+        entry_id = f"line-{line_number}" if legacy else obj.get("id")
+        parent_id = previous_id if legacy else obj.get("parentId")
+        if (not isinstance(entry_id, str) or entry_id in states or entry_id == parent_id
+                or (parent_id is not None and not isinstance(parent_id, str))):
+            bad_lines += 1
+            continue
+        # Unknown parents start without a reply; never borrow from an adjacent sibling branch.
+        replies, turn_index = states.get(parent_id, ((), 0))
+        previous_id = entry_id
+        entry_type = obj.get("type")
+        message = obj.get("message")
+        if entry_type == "reset_boundary":
+            replies = ()
+        elif entry_type == "custom_message" and obj.get("attribution") == "user":
+            # Expanded skill bodies are instructions, not user-authored prose.
+            replies, turn_index = (), turn_index + 1
+        elif entry_type == "message" and isinstance(message, dict):
+            role = message.get("role")
+            text = omp_text(message.get("content"))
+            if role == "assistant" and text:
+                replies += (text,)
+            elif role == "custom" and message.get("attribution") == "user":
+                replies, turn_index = (), turn_index + 1
+            elif role == "user":
+                turn_index += 1
+                if (text and replies and not looks_like_control_prompt(text)
+                        and (include_context_prompts or not looks_like_context_prompt(text))):
+                    timestamp = obj.get("timestamp")
+                    if not isinstance(timestamp, str):
+                        timestamp = None
+                    extracted = ExtractedMessage(
+                        role="user", text=text, timestamp=timestamp,
+                        session_id=header.get("id") if isinstance(header.get("id"), str) else None,
+                        cwd=header.get("cwd") if isinstance(header.get("cwd"), str) else None,
+                        message_id=entry_id,
+                    )
+                    records.append(interaction_record("omp", path, extracted, "\n\n".join(replies), turn_index, max_text_chars))
+                # Even image-only or filtered user turns consume the preceding reply.
+                replies = ()
+        states[entry_id] = replies, turn_index
+    return records, bad_lines
 
 
 def discover_codex_files(root: Path) -> list[Path]:
@@ -251,6 +372,25 @@ def claude_messages(path: Path, include_context_prompts: bool) -> tuple[list[Ext
     return messages, bad_lines
 
 
+def interaction_record(source: str, path: Path, message: ExtractedMessage, previous_reply: str,
+                       turn_index: int, max_text_chars: int) -> dict[str, Any]:
+    user_prompt, user_truncated = truncate_text(message.text, max_text_chars)
+    previous_reply, reply_truncated = truncate_text(clean_text(previous_reply), max_text_chars)
+    return {
+        "source": source,
+        "session_file": str(path),
+        "session_id": message.session_id,
+        "cwd": message.cwd,
+        "timestamp": message.timestamp,
+        "turn_index": turn_index,
+        "source_message_id": message.message_id,
+        "previous_agent_reply": previous_reply,
+        "user_prompt": user_prompt,
+        "user_prompt_truncated": user_truncated,
+        "previous_agent_reply_truncated": reply_truncated,
+    }
+
+
 def records_from_messages(source: str, path: Path, messages: list[ExtractedMessage], max_text_chars: int) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     assistant_buffer: list[str] = []
@@ -262,24 +402,7 @@ def records_from_messages(source: str, path: Path, messages: list[ExtractedMessa
         human_prompt_index += 1
         if not assistant_buffer:
             continue
-        previous_reply = clean_text("\n\n".join(assistant_buffer))
-        user_prompt, user_truncated = truncate_text(message.text, max_text_chars)
-        previous_reply, reply_truncated = truncate_text(previous_reply, max_text_chars)
-        records.append(
-            {
-                "source": source,
-                "session_file": str(path),
-                "session_id": message.session_id,
-                "cwd": message.cwd,
-                "timestamp": message.timestamp,
-                "turn_index": human_prompt_index,
-                "source_message_id": message.message_id,
-                "previous_agent_reply": previous_reply,
-                "user_prompt": user_prompt,
-                "user_prompt_truncated": user_truncated,
-                "previous_agent_reply_truncated": reply_truncated,
-            }
-        )
+        records.append(interaction_record(source, path, message, "\n\n".join(assistant_buffer), human_prompt_index, max_text_chars))
         assistant_buffer = []
     return records
 
@@ -298,6 +421,14 @@ def filter_records(records: list[dict[str, Any]], since: datetime | None, until:
 
 def parse_all(args: argparse.Namespace) -> ParseResult:
     files: list[tuple[str, Path]] = []
+    if args.source in {"all", "omp"}:
+        if args.omp_sessions_dir:
+            sessions_dir = Path(args.omp_sessions_dir).expanduser()
+        elif args.omp_root:
+            sessions_dir = Path(args.omp_root).expanduser() / "sessions"
+        else:
+            sessions_dir = default_omp_sessions_dir()
+        files.extend(("omp", path) for path in discover_omp_files(sessions_dir))
     if args.source in {"all", "codex"}:
         files.extend(("codex", path) for path in discover_codex_files(Path(args.codex_root).expanduser()))
     if args.source in {"all", "claude"}:
@@ -307,12 +438,13 @@ def parse_all(args: argparse.Namespace) -> ParseResult:
     skipped_bad_lines = 0
     files_with_records = 0
     for source, path in files:
-        if source == "codex":
-            messages, bad_lines = codex_messages(path, args.include_context_prompts)
+        if source == "omp":
+            file_records, bad_lines = omp_records(path, args.include_context_prompts, args.max_text_chars)
         else:
-            messages, bad_lines = claude_messages(path, args.include_context_prompts)
+            parser = codex_messages if source == "codex" else claude_messages
+            messages, bad_lines = parser(path, args.include_context_prompts)
+            file_records = records_from_messages(source, path, messages, args.max_text_chars)
         skipped_bad_lines += bad_lines
-        file_records = records_from_messages(source, path, messages, args.max_text_chars)
         if file_records:
             files_with_records += 1
             records.extend(file_records)
