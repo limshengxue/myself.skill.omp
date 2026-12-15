@@ -308,6 +308,19 @@ class ExtractionTests(unittest.TestCase):
                 self.fixture()
                 rows, _, _ = self.run_cli("--source", "omp", script=Path(skill["baseDir"]) / "scripts" / SCRIPT.name)
                 self.assertEqual(len(rows), 1)
+                # The default skill now uses the scalable profile entry point.
+                command = [sys.executable, str(Path(skill["baseDir"]) / "scripts" / "profile_history.py"),
+                           "--source", "omp", "--output", "digest.json", "--cache", f"{scope}-cache.sqlite3"]
+                profiled = subprocess.run(command, cwd=self.project, env=self.env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(profiled.returncode, 0, profiled.stderr)
+                self.assertEqual(json.loads(profiled.stdout)["opened"], 1)
+                digest = json.loads((self.project / "digest.json").read_text())
+                self.assertEqual(digest["status"], "complete")
+                self.assertEqual(digest["coverage"]["observed_occurrences"], 2)
+                self.assertTrue(any(r["previous_agent_reply"] is None for r in digest["evidence"]))
+                refreshed = subprocess.run(command, cwd=self.project, env=self.env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(refreshed.returncode, 0, refreshed.stderr)
+                self.assertEqual(json.loads(refreshed.stdout)["opened"], 0)
                 self.assertFalse((self.home / ".codex").exists())
                 self.assertFalse((self.home / ".claude").exists())
                 shutil.rmtree(installed)
@@ -367,6 +380,8 @@ class ExtractionTests(unittest.TestCase):
         self.assertTrue(captured, "OMP never reached the loopback fixture")
         sent = json.dumps(captured[0]["messages"])
         self.assertIn("--source omp", sent)
+        self.assertIn("profile_history.py", sent)
+        self.assertIn("digest.json", sent)
         self.assertIn(str(installed), sent)
         self.assertIn("Synthetic invocation argument", sent)
         self.assertNotIn("name: distill-myself", sent)  # Frontmatter was stripped by OMP.
